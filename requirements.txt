@@ -1,0 +1,8 @@
+streamlit>=1.37
+paho-mqtt>=2.0
+pandas
+numpy
+scikit-learn
+joblib
+tzdata
+google-generativeai
