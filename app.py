@@ -311,6 +311,51 @@ def tampilkan_monitoring():
 tampilkan_monitoring()
 
 # =====================================================
+# COBA PREDIKSI AI (simulasi manual)
+# =====================================================
+def aturan_esp32(jarak):
+    if jarak <= 10:
+        return "Critical"
+    if jarak <= 50:
+        return "Warning"
+    return "Normal"
+
+
+def predict_proba_table(_model, jarak, getaran=0.0):
+    values = {"water_level_cm": jarak, "vibration_level": getaran}
+    cols = list(getattr(_model, "feature_names_in_", values.keys()))
+    row = pd.DataFrame([[values[c] for c in cols]], columns=cols)
+    return pd.Series(_model.predict_proba(row)[0], index=_model.classes_)
+
+
+st.divider()
+st.subheader("🔮 Coba Prediksi AI (simulasi)")
+if model is None:
+    st.warning("Model belum dimuat, jadi simulasi prediksi belum bisa dijalankan.")
+else:
+    nama_model = model.steps[-1][1].__class__.__name__ if hasattr(model, "steps") else model.__class__.__name__
+    st.caption(
+        f"Model aktif: {nama_model}. Geser jarak untuk melihat prediksi AI "
+        "tanpa menunggu data dari ESP32."
+    )
+    jarak_uji = st.slider("Jarak sensor ke permukaan air (cm)", 1.0, 100.0, 30.0, 0.5)
+    try:
+        hasil = predict_status(model, jarak_uji, 0.0)
+        c1, c2 = st.columns(2)
+        if hasil == "Critical":
+            c1.error(f"Prediksi AI: {hasil} 🚨")
+        elif hasil == "Warning":
+            c1.warning(f"Prediksi AI: {hasil} ⚠️")
+        else:
+            c1.success(f"Prediksi AI: {hasil} ✅")
+        c2.info(f"Aturan ESP32 untuk jarak ini: {aturan_esp32(jarak_uji)}")
+        if hasattr(model, "predict_proba"):
+            st.caption("Keyakinan model per kelas (0 sampai 1):")
+            st.bar_chart(predict_proba_table(model, jarak_uji))
+    except Exception as exc:
+        st.error(f"Prediksi gagal: {exc}")
+
+# =====================================================
 # GEMINI (opsional)
 # =====================================================
 st.divider()
