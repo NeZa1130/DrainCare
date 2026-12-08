@@ -2,8 +2,8 @@ streamlit>=1.37
 paho-mqtt>=2.0
 pandas
 numpy
-scikit-learn
+pillow
+scikit-learn==1.9.1
 joblib
 tzdata
 google-generativeai
-pillow

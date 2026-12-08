@@ -1,60 +1,76 @@
 import os
+import json
 import math
 import time
 import uuid
 import threading
 import csv
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import joblib
 import pandas as pd
 import paho.mqtt.client as mqtt
 import streamlit as st
 
+from fitur_foto import ekstrak_fitur_foto, prediksi_dari_fitur
+
+try:
+    from zoneinfo import ZoneInfo
+
+    TZ = ZoneInfo("Asia/Jakarta")
+except Exception:  # Windows tanpa paket tzdata: WIB = UTC+7 tetap
+    TZ = timezone(timedelta(hours=7))
+
 # =====================================================
 # KONFIGURASI (harus sama dengan kode ESP32)
 # =====================================================
 BASE_DIR = Path(__file__).resolve().parent
-TZ = ZoneInfo("Asia/Jakarta")  # server cloud memakai UTC, jadi set WIB manual
 
 MQTT_BROKER = "broker.emqx.io"
 MQTT_PORT = 1883
-TOPIC_SENSOR = "sic8_draincare/sensor"    # payload ESP32: "69.51"
-TOPIC_STATUS = "sic8_draincare/status"    # payload ESP32: NORMAL / WARNING / CRITICAL
-TOPIC_COMMAND = "sic8_draincare/command"  # hasil prediksi AI (opsional)
+TOPIC_SENSOR = "sic8_draincare/sensor"    # ESP32: "69.51" (jarak saja) ATAU JSON {"distance_cm":69.51,"status":...}
+TOPIC_STATUS = "sic8_draincare/status"    # opsional: "NORMAL" / "WARNING" / "CRITICAL"
+TOPIC_COMMAND = "sic8_draincare/command"  # hasil prediksi AI; juga perintah "snap" ke ESP32-CAM
+TOPIC_CAMERA = "sic8_draincare/camera"    # foto JPEG dari ESP32-CAM (binary)
+TOPIK_FOTO = [TOPIC_CAMERA, "esp32cam/foto"]  # "esp32cam/foto" = topic sketch ESP32-CAM buatan teman
 
-LOG_PATH = BASE_DIR / "log_realtime.csv"  # di cloud sifatnya sementara
+LOG_PATH = BASE_DIR / "log_realtime.csv"
 
+# Nama model Gemini. Bisa diganti lewat environment / secrets: GEMINI_MODEL
+GEMINI_MODEL_DEFAULT = "gemini-3.8-flash"
+
+# Rentang aturan ESP32 (dipakai untuk peringatan di dashboard)
 JARAK_MIN_VALID = 1
 JARAK_MAX_VALID = 100
 
-st.set_page_config(page_title="DRAINCARE AI", page_icon="🌊", layout="wide")
+# Nama status versi kode ESP32 teman -> nama standar dashboard
+NAMA_STATUS_ESP = {"BAHAYA": "CRITICAL", "SIAGA": "WARNING"}
+
+st.set_page_config(page_title="DRAINCARE AI", layout="wide")
 st.title("🌊 DRAINCARE AI - Smart Drainage System")
 
 
-def get_secret(name, default=""):
-    """Baca dari Streamlit Secrets (cloud), fallback ke environment (lokal)."""
-    try:
-        if name in st.secrets:
-            return str(st.secrets[name]).strip()
-    except Exception:
-        pass
-    return os.environ.get(name, default).strip()
+def waktu_sekarang():
+    return datetime.now(TZ).strftime("%H:%M:%S")
 
 
 # =====================================================
-# LOAD MODEL
+# LOAD MODEL (SATU MODEL: model_draincare.pkl)
 # =====================================================
 @st.cache_resource
 def load_model():
     path = BASE_DIR / "model_draincare.pkl"
     try:
-        return joblib.load(path), ""
+        paket = joblib.load(path)
     except Exception as exc:
         return None, str(exc)
+
+    if not (isinstance(paket, dict) and "model" in paket):
+        return None, "Format model_draincare.pkl lama. Jalankan: python training_model.py"
+
+    return paket, ""
 
 
 @st.cache_resource
@@ -76,33 +92,56 @@ model_tren = load_model_tren()
 # HELPER
 # =====================================================
 def parse_payload(raw):
-    """Terima 'jarak' atau 'jarak,getaran'. Return (jarak, getaran) atau None."""
-    parts = [p.strip() for p in raw.split(",")]
-    try:
-        if len(parts) == 1:
-            jarak, getaran = float(parts[0]), 0.0
-        elif len(parts) == 2:
-            jarak, getaran = float(parts[0]), float(parts[1])
-        else:
+    """
+    Terima: 'jarak' | 'jarak,getaran' | JSON {"distance_cm":69.51,"status":"NORMAL",...}
+    Return (jarak, getaran, status_esp atau None), atau None kalau tidak valid.
+    """
+    status_esp = None
+
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+            jarak_mentah = data.get("distance_cm")
+            if jarak_mentah is None:
+                return None
+            jarak, getaran = float(jarak_mentah), 0.0
+            status_esp = data.get("status")
+        except (ValueError, TypeError, AttributeError):
             return None
-    except ValueError:
-        return None
+    else:
+        parts = [p.strip() for p in raw.split(",")]
+        try:
+            if len(parts) == 1:
+                jarak, getaran = float(parts[0]), 0.0
+            elif len(parts) == 2:
+                jarak, getaran = float(parts[0]), float(parts[1])
+            else:
+                return None
+        except ValueError:
+            return None
+
     if not (math.isfinite(jarak) and math.isfinite(getaran)):
         return None
     if jarak < 0 or jarak > 400 or getaran < 0:
         return None
-    return jarak, getaran
+
+    if status_esp:
+        status_esp = str(status_esp).upper()
+        status_esp = NAMA_STATUS_ESP.get(status_esp, status_esp)
+
+    return jarak, getaran, status_esp
 
 
-def predict_status(_model, jarak, getaran):
-    values = {"water_level_cm": jarak, "vibration_level": getaran}
-    cols = list(getattr(_model, "feature_names_in_", values.keys()))
-    row = pd.DataFrame([[values[c] for c in cols]], columns=cols)
-    return str(_model.predict(row)[0])
+def predict_status(_model, jarak, fitur_foto):
+    """Model tunggal: jarak sensor + foto ESP32-CAM -> Normal / Warning / Critical."""
+    if fitur_foto is None:
+        return "Menunggu foto ESP32-CAM"
+    status, _ = prediksi_dari_fitur(_model, jarak, fitur_foto)
+    return status.capitalize()
 
 
 def hitung_tren(_model_tren, recent, jarak, getaran):
-    """Jarak mengecil = air naik."""
+    """Jarak mengecil = air naik. Pakai model tren kalau ada, kalau tidak pakai aturan."""
     if _model_tren is not None and len(recent) >= 2:
         try:
             feat = pd.DataFrame(
@@ -137,11 +176,17 @@ def start_mqtt(_model, _model_tren):
         "rejected": 0,
         "last_raw": "(belum ada pesan)",
         "esp_status": None,
+        "esp_status_time": None,
+        "foto_bytes": None,
+        "foto_fitur": None,
+        "foto_waktu": None,
+        "foto_count": 0,
     }
 
     def on_connect(client, userdata, flags, reason_code, properties):
         if reason_code == 0:
-            client.subscribe([(TOPIC_SENSOR, 0), (TOPIC_STATUS, 0)])
+            # Subscribe di sini supaya otomatis ulang setelah reconnect
+            client.subscribe([(TOPIC_SENSOR, 0), (TOPIC_STATUS, 0)] + [(t, 0) for t in TOPIK_FOTO])
             with state["lock"]:
                 state["connection_error"] = ""
         else:
@@ -149,15 +194,36 @@ def start_mqtt(_model, _model_tren):
                 state["connection_error"] = str(reason_code)
 
     def on_message(client, userdata, msg):
+        # ---- FOTO dari ESP32-CAM (binary, jangan di-decode jadi teks) ----
+        if msg.topic in TOPIK_FOTO:
+            data_foto = bytes(msg.payload)
+            if data_foto[:2] != b"\xff\xd8":  # bukan JPEG
+                return
+            try:
+                fitur = ekstrak_fitur_foto(data_foto)
+            except Exception as exc:
+                print(f"Foto tidak bisa dibaca: {exc}")
+                return
+            with state["lock"]:
+                state["foto_bytes"] = data_foto
+                state["foto_fitur"] = fitur
+                state["foto_waktu"] = time.time()
+                state["foto_count"] += 1
+            return
+
         raw = msg.payload.decode("utf-8", errors="replace").strip()
+        print("MQTT masuk:", msg.topic, repr(raw))  # tampil di terminal VS Code
+
         with state["lock"]:
             state["msg_count"] += 1
-            state["last_raw"] = f"{msg.topic} -> {raw[:40]!r}"
+            state["last_raw"] = f"{msg.topic} -> {raw!r}"
 
         if msg.topic == TOPIC_STATUS:
             with state["lock"]:
-                state["esp_status"] = raw.upper()[:20]
+                state["esp_status"] = raw.upper()
+                state["esp_status_time"] = time.time()
             return
+
         if msg.topic != TOPIC_SENSOR:
             return
 
@@ -166,13 +232,22 @@ def start_mqtt(_model, _model_tren):
             with state["lock"]:
                 state["rejected"] += 1
             return
-        jarak, getaran = parsed
+        jarak, getaran, status_json = parsed
+
+        if status_json:
+            with state["lock"]:
+                state["esp_status"] = status_json
+                state["esp_status_time"] = time.time()
+
+        with state["lock"]:
+            fitur_foto = state["foto_fitur"]
 
         prediksi = "Model belum tersedia"
         if _model is not None:
             try:
-                prediksi = predict_status(_model, jarak, getaran)
-            except Exception:
+                prediksi = predict_status(_model, jarak, fitur_foto)
+            except Exception as exc:
+                print(f"Prediksi gagal: {exc}")
                 prediksi = "Prediksi gagal"
 
         with state["lock"]:
@@ -183,7 +258,7 @@ def start_mqtt(_model, _model_tren):
         tren = hitung_tren(_model_tren, recent, jarak, getaran)
 
         data = {
-            "waktu": datetime.now(TZ).strftime("%H:%M:%S"),
+            "waktu": waktu_sekarang(),
             "timestamp": time.time(),
             "jarak": jarak,
             "getaran": getaran,
@@ -194,7 +269,7 @@ def start_mqtt(_model, _model_tren):
             state["current"] = data
             state["history"].append(data.copy())
 
-        # Log CSV: di cloud file ini hilang saat aplikasi restart, jadi gagal tidak masalah.
+        # Log CSV (path absolut, tidak tergantung folder tempat streamlit dijalankan)
         try:
             baru = not LOG_PATH.exists()
             with open(LOG_PATH, "a", newline="") as f:
@@ -202,15 +277,15 @@ def start_mqtt(_model, _model_tren):
                 if baru:
                     w.writerow(["waktu", "jarak", "getaran", "status_ai", "status_esp32", "tren"])
                 w.writerow([data["waktu"], jarak, getaran, prediksi, esp_status or "-", tren])
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"Gagal simpan CSV: {e}")
 
         if prediksi in ("Normal", "Warning", "Critical"):
             client.publish(TOPIC_COMMAND, prediksi)
 
     client = mqtt.Client(
         mqtt.CallbackAPIVersion.VERSION2,
-        client_id=f"draincare-web-{uuid.uuid4().hex[:8]}",
+        client_id=f"draincare-dash-{uuid.uuid4().hex[:8]}",
     )
     client.on_connect = on_connect
     client.on_message = on_message
@@ -225,8 +300,12 @@ client, state = start_mqtt(model, model_tren)
 if model_error:
     st.warning(
         f"Model belum bisa dimuat: {model_error}. "
-        "Data MQTT tetap ditampilkan. Pastikan versi scikit-learn di requirements.txt "
-        "sama dengan versi saat training."
+        "Data MQTT tetap ditampilkan. Jalankan training_model.py lalu restart dashboard."
+    )
+elif model is not None and model.get("dummy"):
+    st.warning(
+        "⚠️ Model ini masih CONTOH (dilatih dari data dummy). "
+        "Latih ulang dengan data ESP32-CAM asli sebelum presentasi: python training_model.py"
     )
 
 
@@ -243,6 +322,11 @@ def snapshot():
         )
 
 
+def snapshot_foto():
+    with state["lock"]:
+        return state["foto_bytes"], state["foto_waktu"], state["foto_count"]
+
+
 # =====================================================
 # TAMPILAN REAL-TIME
 # =====================================================
@@ -256,15 +340,22 @@ def tampilkan_monitoring():
         st.warning(f"🟠 Menghubungkan ke broker MQTT... {error}")
 
     st.caption(
-        f"Pesan masuk: {n_msg} · Ditolak: {n_rej} · Terakhir: {last_raw}"
+        f"Topic: {TOPIC_SENSOR}, {TOPIC_STATUS}, {TOPIC_CAMERA} · Pesan masuk: {n_msg} · "
+        f"Ditolak: {n_rej} · Terakhir: {last_raw}"
     )
 
     col1, col2, col3, col4 = st.columns(4)
 
     if data:
         col1.metric("Jarak sensor ke permukaan air", f"{data['jarak']:.1f} cm")
-        col2.metric("Status ESP32 (aturan lokal)", esp_status or "-")
 
+        # Status lokal dari ESP32 (aturan di mikrokontroler)
+        if esp_status:
+            col2.metric("Status ESP32 (aturan lokal)", esp_status)
+        else:
+            col2.metric("Status ESP32 (aturan lokal)", "-")
+
+        # Status prediksi AI
         status = data["status"]
         if status == "Critical":
             col3.error(f"Prediksi AI: {status} 🚨")
@@ -278,7 +369,7 @@ def tampilkan_monitoring():
         col4.metric("Tren Air", data.get("tren", "-"))
 
         age = max(0, time.time() - data["timestamp"])
-        st.caption(f"Data terakhir: {data['waktu']} WIB · {age:.0f} detik lalu")
+        st.caption(f"Data terakhir: {data['waktu']} · {age:.0f} detik lalu")
         if age > 10:
             st.warning("Belum ada data baru dari ESP32.")
 
@@ -286,7 +377,7 @@ def tampilkan_monitoring():
             if esp_status != status.upper():
                 st.warning(
                     f"Prediksi AI ({status}) berbeda dengan status ESP32 ({esp_status}). "
-                    "Biasanya terjadi di dekat batas 10 cm atau 50 cm."
+                    "Biasanya terjadi di dekat batas jarak 10 cm atau 50 cm."
                 )
 
         if not JARAK_MIN_VALID <= data["jarak"] <= JARAK_MAX_VALID:
@@ -294,9 +385,31 @@ def tampilkan_monitoring():
                 f"Jarak di luar rentang {JARAK_MIN_VALID}–{JARAK_MAX_VALID} cm. "
                 "Prediksi AI belum tervalidasi untuk pembacaan ini."
             )
-        st.caption("Sensor getaran belum dipasang. LED dan buzzer mengikuti aturan lokal ESP32.")
+        st.caption(
+            "Sensor getaran belum dipasang. LED dan buzzer bekerja menurut aturan lokal ESP32."
+        )
     else:
         st.info("Menunggu data dari ESP32... Pastikan ESP32 menyala dan terhubung WiFi/MQTT.")
+
+    # ---- Foto terbaru dari ESP32-CAM ----
+    st.subheader("📷 Foto Terbaru (ESP32-CAM)")
+    foto, foto_waktu, n_foto = snapshot_foto()
+
+    if foto:
+        umur = max(0, time.time() - foto_waktu)
+        jam = datetime.fromtimestamp(foto_waktu, TZ).strftime("%H:%M:%S")
+        st.image(
+            foto,
+            caption=f"Diambil pukul {jam} WIB · {umur:.0f} detik lalu · total {n_foto} foto",
+            width=480,
+        )
+        if umur > 20:
+            st.warning("Foto belum diperbarui. Cek ESP32-CAM.")
+    else:
+        st.info("Menunggu foto dari ESP32-CAM...")
+
+    if st.button("Ambil foto sekarang", key="btn_snap"):
+        client.publish(TOPIC_COMMAND, "snap")
 
     if history:
         st.subheader("Grafik Real-Time Jarak")
@@ -311,51 +424,6 @@ def tampilkan_monitoring():
 tampilkan_monitoring()
 
 # =====================================================
-# COBA PREDIKSI AI (simulasi manual)
-# =====================================================
-def aturan_esp32(jarak):
-    if jarak <= 10:
-        return "Critical"
-    if jarak <= 50:
-        return "Warning"
-    return "Normal"
-
-
-def predict_proba_table(_model, jarak, getaran=0.0):
-    values = {"water_level_cm": jarak, "vibration_level": getaran}
-    cols = list(getattr(_model, "feature_names_in_", values.keys()))
-    row = pd.DataFrame([[values[c] for c in cols]], columns=cols)
-    return pd.Series(_model.predict_proba(row)[0], index=_model.classes_)
-
-
-st.divider()
-st.subheader("🔮 Coba Prediksi AI (simulasi)")
-if model is None:
-    st.warning("Model belum dimuat, jadi simulasi prediksi belum bisa dijalankan.")
-else:
-    nama_model = model.steps[-1][1].__class__.__name__ if hasattr(model, "steps") else model.__class__.__name__
-    st.caption(
-        f"Model aktif: {nama_model}. Geser jarak untuk melihat prediksi AI "
-        "tanpa menunggu data dari ESP32."
-    )
-    jarak_uji = st.slider("Jarak sensor ke permukaan air (cm)", 1.0, 100.0, 30.0, 0.5)
-    try:
-        hasil = predict_status(model, jarak_uji, 0.0)
-        c1, c2 = st.columns(2)
-        if hasil == "Critical":
-            c1.error(f"Prediksi AI: {hasil} 🚨")
-        elif hasil == "Warning":
-            c1.warning(f"Prediksi AI: {hasil} ⚠️")
-        else:
-            c1.success(f"Prediksi AI: {hasil} ✅")
-        c2.info(f"Aturan ESP32 untuk jarak ini: {aturan_esp32(jarak_uji)}")
-        if hasattr(model, "predict_proba"):
-            st.caption("Keyakinan model per kelas (0 sampai 1):")
-            st.bar_chart(predict_proba_table(model, jarak_uji))
-    except Exception as exc:
-        st.error(f"Prediksi gagal: {exc}")
-
-# =====================================================
 # GEMINI (opsional)
 # =====================================================
 st.divider()
@@ -363,19 +431,20 @@ st.subheader("🤖 Tanya AI Assistant")
 tanya = st.text_input("Contoh: Kenapa statusnya berubah jadi Critical?")
 if st.button("Tanya AI"):
     data, _, _, _, _, _, esp_status = snapshot()
-    api_key = get_secret("GEMINI_API_KEY")
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not tanya.strip():
         st.info("Isi pertanyaan terlebih dahulu.")
     elif not data:
         st.info("Tunggu data dari ESP32.")
     elif not api_key:
-        st.info("Gemini belum dikonfigurasi (GEMINI_API_KEY). Monitoring tetap berjalan.")
+        st.info("Gemini belum dikonfigurasi (GEMINI_API_KEY). Monitoring MQTT tetap berjalan.")
     else:
         try:
             import google.generativeai as genai
 
             genai.configure(api_key=api_key)
-            llm = genai.GenerativeModel(get_secret("GEMINI_MODEL", "gemini-1.5-flash"))
+            # Set GEMINI_MODEL di environment kalau nama model default sudah tidak tersedia.
+            llm = genai.GenerativeModel(os.environ.get("GEMINI_MODEL", GEMINI_MODEL_DEFAULT))
             context = (
                 f"Jarak sensor ke permukaan air: {data['jarak']:.1f} cm "
                 "(jarak kecil berarti air tinggi). "
